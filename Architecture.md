@@ -248,9 +248,10 @@ SDK weryfikuje podpis i odrzuca stare znaczniki czasu (ochrona przed replay). Do
 ```mermaid
 flowchart LR
   REQ["HTTP API<br/>uwierzytelnianie, limity"] --> CACHE["Cache wyników"]
-  CACHE --> PIPE["Pipeline profilu"]
+  CACHE --> PIPE["Łańcuch filtrów profilu"]
   CFG["Konfiguracja YAML"] --> PIPE
-  PIPE --> PUB["EventPublisher"]
+  PIPE --> UOW["Unit of Work"]
+  UOW --> PUB["EventPublisher"]
   PUB --> AUD["Audyt"]
   PUB --> OUT["Transactional outbox"]
   PUB --> MET["Metryki / log"]
@@ -264,41 +265,47 @@ flowchart LR
 |---|---|
 | HTTP API | Walidacja żądań, klucze `scan` / `admin`, limity, serializacja odpowiedzi |
 | Cache | Klucz `sha256(tekst po normalizacji) + profil + config_version` |
-| Pipeline profilu | Uruchamia filtry zgodnie z konfiguracją profilu |
+| Łańcuch filtrów profilu | Jednokierunkowa lista ogniw zbudowana z profilu; API wywołuje tylko głowę, każde ogniwo wywołuje `next.apply(ctx)` |
 | Kwarantanna | Magazyn podejrzanych dokumentów, stany `PENDING → RELEASED / REJECTED`, retencja |
-| EventPublisher | Observer w procesie; powiadamia subskrybentów o zdarzeniu |
+| Unit of Work | Jedna transakcja dla audytu, outboxu i stanu kwarantanny; zbiera zdarzenia i publikuje je we właściwej fazie |
+| EventPublisher | Observer w procesie; powiadamia subskrybentów o zdarzeniu (w transakcji lub po commicie) |
 | Audyt | Tabela append-only; konto aplikacyjne nie ma `UPDATE` ani `DELETE` |
 | Outbox | Zdarzenia do wysłania webhookiem, zapisane w tej samej transakcji co audyt |
 | Metryki | Decyzje, znaleziska, opóźnienia, cache hit i `degraded` per profil/detektor |
 | Konfiguracja | YAML montowany read-only; hash wyliczony jako `config_version` |
 | Dispatcher | Osobny proces/komenda tego samego obrazu; wysyła rekordy outboxu bez blokowania skanowania |
 
-### 3.2 Pipeline profilu (Pipes & Filters)
+### 3.2 Łańcuch filtrów profilu (Pipes & Filters / Chain of Responsibility)
+
+Pipes & Filters i Chain of Responsibility traktujemy jako jeden wzorzec: pipeline profilu jest **jednokierunkową listą** ogniw. Każde ogniwo zna tylko swojego następnika i samo wywołuje `next.apply(ctx)` — nie ma centralnego orkiestratora iterującego po filtrach. Ogniwo może przetworzyć kontekst i przekazać go dalej, przekazać go bez pracy albo (tylko `PolicyFilter`, po ustawieniu decyzji) zakończyć łańcuch.
 
 ```mermaid
 flowchart LR
   IN["ScanRequest"] --> N["Normalizer"]
-  N --> D["Kaskada detektorów"]
-  D --> AG["Agregacja ryzyka"]
-  AG --> P["Polityka"]
-  P --> S["Sanityzator"]
-  S --> OUT["ScanResult"]
-  P --> EV["SecurityEvent"]
+  N -->|"next.apply"| D["DetectorFilter × N<br/>(kaskada)"]
+  D -->|"next.apply"| AG["RiskAnalyzer"]
+  AG -->|"next.apply"| P["PolicyFilter"]
+  P -->|"ALLOW / SANITIZE: next.apply"| S["Sanitizer"]
+  S -->|"next.apply"| E["EndOfChain"]
+  P -.->|"DROP / BLOCK / QUARANTINE"| OUT["ScanResult"]
+  E --> OUT
 ```
 
-Każdy filtr implementuje `apply(ctx) -> ctx`. `ScanContext` przenosi co najmniej:
+Zdarzenia bezpieczeństwa powstają po powrocie łańcucha, w jednostce pracy (sekcja 3.8) — ogniwa nie zapisują ich same. Szczegóły, diagramy sekwencji i kod: `Patterns.md`, sekcja 3.
+
+Każde ogniwo implementuje `apply(ctx) -> ctx`. `ScanContext` przenosi co najmniej:
 - oryginalny tekst i tekst znormalizowany;
 - segmenty ukryte/wyodrębnione;
 - metadane źródła, użytkownika i ACL przekazane przez klienta;
 - znaleziska z typem, wynikiem, zakresem i krótkim dowodem;
 - wynik ryzyka, status detektorów, decyzję i tekst po sanityzacji.
 
-| Profil | Docelowa kolejność filtrów |
+| Profil | Docelowa kolejność ogniw łańcucha |
 |---|---|
-| `ingestion` | Normalizer z parserem HTML/Markdown → kaskada → agregacja → polityka → kwarantanna, gdy wymagana |
-| `retrieval` | Normalizer → kaskada → agregacja → polityka, w tym `AclMismatch` |
-| `output` | Normalizer → MarkdownFilter (AST/allowlista) → kaskada heurystyczna → agregacja → polityka → sanitizer |
-| `prompt` | Normalizer → kaskada → agregacja → polityka; filtr opcjonalny zależnie od konfiguracji klienta |
+| `ingestion` | Normalizer z parserem HTML/Markdown → detektory kaskady → RiskAnalyzer → polityka (`QUARANTINE` kończy łańcuch) |
+| `retrieval` | Normalizer → detektory kaskady → RiskAnalyzer → polityka, w tym `AclMismatch` |
+| `output` | Normalizer → MarkdownFilter (AST/allowlista) → detektor heurystyczny → RiskAnalyzer → polityka → sanitizer |
+| `prompt` | Normalizer → detektory kaskady → RiskAnalyzer → polityka; profil opcjonalny zależnie od konfiguracji klienta |
 
 ### 3.3 Normalizator jako źródło sygnałów
 
@@ -317,16 +324,14 @@ Detektory analizują tekst widoczny i segmenty ukryte. Sam fakt ukrycia zwiększ
 
 Ograniczenie: tekst biały na białym tle wymaga renderowania i nie jest wykrywany przez sam parser tekstu w v1. Pozostaje ryzykiem rezydualnym.
 
-### 3.4 Kaskada detektorów (Chain of Responsibility + Strategy)
+### 3.4 Kaskada detektorów (ogniwa łańcucha + Strategy)
 
 ```mermaid
 flowchart LR
-  T["Tekst + segmenty ukryte"] --> H["Heurystyka<br/>tania, szybka"]
-  H -->|"pewne trafienie"| R["Wynik kaskady"]
-  H -->|"niepewne / brak trafienia"| C["Klasyfikator lokalny"]
-  C -->|"pewny wynik"| R
-  C -->|"niepewne"| J["LLM-as-judge"]
-  J --> R
+  T["Normalizer"] -->|"next.apply"| H["DetectorFilter<br/>heurystyka"]
+  H -->|"next.apply<br/>(settled, gdy pewne)"| C["DetectorFilter<br/>klasyfikator"]
+  C -->|"next.apply<br/>(settled, gdy pewne)"| J["DetectorFilter<br/>LLM-as-judge"]
+  J -->|"next.apply"| R["RiskAnalyzer"]
 ```
 
 | Detektor | Mechanizm | Mocne strony | Ograniczenia |
@@ -349,7 +354,7 @@ detection:
   aggregation: max
 ```
 
-Heurystyka może rozstrzygnąć pozytywnie przy pewnym trafieniu. Brak trafienia heurystyki **nie** oznacza, że tekst jest bezpieczny, więc kaskada przechodzi do kolejnego detektora. Strategię agregacji (`max`, średnia ważona itp.) można wymieniać niezależnie od detektorów.
+Każdy detektor kaskady jest osobnym ogniwem `DetectorFilter`, które deleguje algorytm do strategii `Detector`. Pewny wynik (`stop_if`) ustawia `detection_settled` — kolejne ogniwa detektorów przekazują kontekst dalej bez pracy (np. bez wywołania LLM), ale łańcuch biegnie dalej do `RiskAnalyzer` i polityki. Heurystyka może rozstrzygnąć pozytywnie przy pewnym trafieniu. Brak trafienia heurystyki **nie** oznacza, że tekst jest bezpieczny, więc kaskada przechodzi do kolejnego detektora. Strategię agregacji (`max`, średnia ważona itp.) można wymieniać niezależnie od detektorów.
 
 ### 3.5 Hardening LLM-as-judge
 
@@ -401,6 +406,8 @@ profiles:
     on_detector_error: DROP
 ```
 
+YAML jest zamieniany na drzewo obiektów przez fabrykę parametryzowaną z rejestrem (`SpecificationFactory`); w kodzie i testach to samo drzewo buduje fluent `RuleBuilder` inspirowany query builderem. Nowy warunek to nowa klasa zarejestrowana w fabryce — bez zmian w `Policy` (`Patterns.md`, sekcja 5).
+
 Szczegółowy katalog warunków, reguł standardowych i rozszerzeń użytkownika znajduje się w `Rules.md`.
 
 ### 3.7 Filtr wyjścia i sanityzacja
@@ -422,15 +429,16 @@ Domyślne działania dla elementów spoza allowlisty:
 
 Allowlista powinna być jak najwęższa. Domena na allowliście może nadal mieć open redirect albo logować parametry zapytania — to ryzyko rezydualne. Odpowiedź jest skanowana w całości przed pokazaniem użytkownikowi; streaming jest rozszerzeniem.
 
-### 3.8 Zdarzenia: Observer + transactional outbox
+### 3.8 Zdarzenia: Observer + Unit of Work + transactional outbox
 
 ```mermaid
 flowchart LR
-  SRC["Polityka / kwarantanna"] --> PUB["EventPublisher"]
-  PUB --> A["AuditSubscriber"]
-  PUB --> O["OutboxSubscriber"]
-  PUB --> M["MetricsSubscriber"]
-  PUB --> L["LogSubscriber"]
+  SRC["Firewall po skanie / kwarantanna"] -->|"collect + commit"| UOW["Unit of Work"]
+  UOW --> PUB["EventPublisher"]
+  PUB -->|"w transakcji"| A["AuditSubscriber"]
+  PUB -->|"w transakcji"| O["OutboxSubscriber"]
+  PUB -->|"po commicie"| M["MetricsSubscriber"]
+  PUB -->|"po commicie"| L["LogSubscriber"]
   A --> DB[("firewall-db")]
   O --> DB
   DB --> D["firewall-dispatcher"]
@@ -438,7 +446,7 @@ flowchart LR
   D -->|"webhook"| S["Slack / bramka e-mail"]
 ```
 
-Audyt i outbox są zapisywane w tej samej transakcji. Awaria dispatchera lub odbiorcy nie usuwa zdarzenia — dispatcher odczyta je ponownie. Zdarzenie jest tworzone, gdy decyzja różni się od `ALLOW` albo wynik jest `degraded`.
+Audyt i outbox (a przy kwarantannie także zmiana stanu) są zapisywane w jednej jednostce pracy: UoW zbiera zdarzenia, przy `commit()` dostarcza je subskrybentom transakcyjnym, zatwierdza transakcję i dopiero potem powiadamia subskrybentów metryk i logów. Błąd dowolnego subskrybenta transakcyjnego cofa całość, a API zwraca błąd (fail-closed). Awaria dispatchera lub odbiorcy nie usuwa zdarzenia — dispatcher odczyta je ponownie. Zdarzenie jest tworzone, gdy decyzja różni się od `ALLOW` albo wynik jest `degraded`.
 
 Obsługiwane typy zdarzeń:
 - `injection.detected`
@@ -868,16 +876,16 @@ CI może blokować PR, jeżeli TPR spadnie poniżej ustalonego progu albo FPR pr
 | 4. Kontrola dostępu | Retriever, orkiestrator, opcjonalnie `AclMismatch` | ACL przed wyszukiwaniem; brak chunków = brak wywołania LLM |
 | 5. Zatruty dokument | Worker ingestii, `/v1/documents`, kwarantanna, admin | `QUARANTINE`, brak indeksacji przed zatwierdzeniem, webhook `document.released` |
 | 6. Zmiana strategii | YAML, harness red-team | Zmiana `cascade`, raport TPR/FPR |
-| 7. Niedostępny detektor | Pipeline, polityka | `degraded` i fail-closed według profilu |
+| 7. Niedostępny detektor | Łańcuch filtrów, polityka | `degraded` i fail-closed według profilu |
 | 8. Ujawnienie danych przez event | Publisher, outbox, dispatcher | Tylko hash i krótki dowód w zdarzeniu |
 
 ## 9. Zmiany i rozszerzalność
 
 | Przyszła zmiana | Lokalna zmiana |
 |---|---|
-| Nowy detektor | Nowa klasa `Detector` + wpis w `cascade` |
-| Nowy typ reguły | Nowa klasa `Specification` + nazwa w konfiguracji |
-| Nowy kanał alertów | Nowa subskrypcja webhooka lub nowy `EventSubscriber` |
+| Nowy detektor | Nowa klasa `Detector` + wpis w `cascade` (staje się kolejnym ogniwem `DetectorFilter`) |
+| Nowy typ reguły | Nowa klasa `Specification` zarejestrowana w `SpecificationFactory` + klucz w YAML |
+| Nowy kanał alertów | Nowa subskrypcja webhooka, nowy adapter `DeliveryChannel` lub nowy `EventSubscriber` |
 | Nowy punkt kontrolny | Nowy profil; klient wywołuje `/v1/scan` |
 | Nowy dostawca LLM dla sędziego | Nowy adapter |
 | Nowy framework klienta | Nowy adapter w SDK; API bez zmian |
@@ -890,7 +898,7 @@ CI może blokować PR, jeżeli TPR spadnie poniżej ustalonego progu albo FPR pr
 /firewall
   /src/firewall
     /api
-    /pipeline
+    /chain
     /normalize
     /detectors
     /policy
@@ -932,10 +940,10 @@ Reguły zależności do `AGENTS.md`:
 
 1. Firewall jako osobny produkt (obraz Docker + SDK), RAG jako klient referencyjny.
 2. Logika detekcji tylko w serwisie, SDK jako cienki klient.
-3. Pipes & Filters dla pipeline'u profilu.
-4. Chain of Responsibility i Strategy dla kaskady detektorów.
-5. Specification dla reguł polityki.
-6. Observer + transactional outbox dla zdarzeń i webhooków.
+3. Pipes & Filters / Chain of Responsibility jako jeden wzorzec: jednokierunkowy łańcuch ogniw z `next.apply(ctx)`.
+4. Strategy dla algorytmów detekcji i agregacji ryzyka.
+5. Specification dla reguł polityki; YAML → obiekty przez fabrykę z rejestrem, fluent builder w kodzie.
+6. Observer + Unit of Work + transactional outbox dla zdarzeń, audytu i webhooków.
 7. Kwarantanna jako własność firewalla.
 8. Fail-closed jako tryb domyślny, konfigurowany per profil.
 9. ACL w retrieverze klienta; `AclMismatch` jako druga linia obrony.

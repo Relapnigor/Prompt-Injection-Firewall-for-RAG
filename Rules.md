@@ -84,6 +84,8 @@ Warunki są małymi, testowalnymi obiektami. Można je łączyć przez `and`, `o
 | `or` | lista warunków | Co najmniej jeden warunek jest spełniony |
 | `not` | jeden warunek | Warunek wewnętrzny nie jest spełniony |
 
+Klucz warunku w YAML wybiera klasę z rejestru `SpecificationFactory`. Programista może dodać własny warunek (klasa + `from_config` + rejestracja), a w kodzie budować reguły fluent builderem — opis i przykłady w `Patterns.md`, sekcja 5.
+
 Wartości `source.trust` muszą pochodzić z kontrolowanej konfiguracji klienta. Nie należy automatycznie uznawać źródła za `internal` tylko na podstawie jego nazwy lub rozszerzenia URI.
 
 ### 2.3 Typy znalezisk
@@ -124,10 +126,10 @@ Domyślne zasady:
 ```yaml
 profiles:
   ingestion:
-    filters:
+    chain:
       - normalizer
       - detector_cascade
-      - aggregation
+      - risk_analyzer
       - policy
     policy:
       - id: ingestion-injection
@@ -180,10 +182,10 @@ Kolejność priorytetów:
 ```yaml
 profiles:
   retrieval:
-    filters:
+    chain:
       - normalizer
       - detector_cascade
-      - aggregation
+      - risk_analyzer
       - policy
     policy:
       - id: retrieval-acl-mismatch
@@ -228,11 +230,11 @@ Cel: zabezpieczyć użytkownika i przeglądarkę przed niebezpiecznym Markdown, 
 ```yaml
 profiles:
   output:
-    filters:
+    chain:
       - normalizer
       - markdown_ast_filter
       - detector_cascade
-      - aggregation
+      - risk_analyzer
       - policy
       - sanitizer
     markdown:
@@ -283,10 +285,10 @@ Służy do kontroli bezpośredniego prompt injection w treści użytkownika. Nie
 ```yaml
 profiles:
   prompt:
-    filters:
+    chain:
       - normalizer
       - detector_cascade
-      - aggregation
+      - risk_analyzer
       - policy
     policy:
       - id: prompt-explicit-override
