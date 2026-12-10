@@ -659,7 +659,7 @@ sequenceDiagram
   participant SV as SchemaValidator
   participant RF as RuleFactory
   participant SF as SpecificationFactory
-  participant AND as AndSpec.from_config
+  participant ANDS as AndSpec.from_config
   participant PV as PolicyValidator
   participant PR as ProfileRegistry
   CL->>CL: yaml.safe_load(firewall.yaml)
@@ -668,12 +668,12 @@ sequenceDiagram
   CL->>RF: create(rule: untrusted-source)
   RF->>SF: create({and: [...]}, path="untrusted-source.when")
   SF->>SF: registry["and"] → AndSpec
-  SF->>AND: from_config([...], factory, path)
-  AND->>SF: create({source_trust: external}, path[0])
-  SF-->>AND: SourceTrust("external")
-  AND->>SF: create({risk_above: 0.4}, path[1])
-  SF-->>AND: RiskAbove(0.4)
-  AND-->>SF: AndSpec(SourceTrust, RiskAbove)
+  SF->>ANDS: from_config([...], factory, path)
+  ANDS->>SF: create({source_trust: external}, path[0])
+  SF-->>ANDS: SourceTrust("external")
+  ANDS->>SF: create({risk_above: 0.4}, path[1])
+  SF-->>ANDS: RiskAbove(0.4)
+  ANDS-->>SF: AndSpec(SourceTrust, RiskAbove)
   SF-->>RF: Specification
   RF-->>CL: Rule(id, spec, DROP, severity)
   CL->>PV: validate(policy)
